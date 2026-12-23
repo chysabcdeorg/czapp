@@ -1,0 +1,422 @@
+# Managed by QA iOS v1 sha256=e081febca11d4d6a9783e8e740d3ceb8a13a5d44dc4dbad86da1561103939889
+name: QA iOS
+run-name: 'QA #${{ inputs.task }} · ${{ inputs.version }}'
+on:
+  workflow_dispatch:
+    inputs:
+      task: {required: true, type: string}
+      version: {required: true, type: string}
+      number: {required: true, type: string}
+      sha: {required: true, type: string}
+      app_id: {required: true, type: string}
+      bundle_id: {required: true, type: string}
+permissions:
+  contents: read
+concurrency:
+  group: qa-ios-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      QA_TASK: ${{ inputs.task }}
+      QA_NUMBER: ${{ inputs.number }}
+      QA_VERSION: ${{ inputs.version }}
+      QA_SHA: ${{ inputs.sha }}
+      QA_APP_ID: ${{ inputs.app_id }}
+      QA_BUNDLE_ID: ${{ inputs.bundle_id }}
+    steps:
+      - name: Start QA build
+        env:
+          QA_BUILD_REPORT_URL: ${{ secrets.QA_BUILD_REPORT_URL }}
+        run: |
+          cat > "$RUNNER_TEMP/qa_ios.py" <<'QA_PY'
+          """QA iOS runner. Runs only on GitHub-hosted macOS, never on the QA server."""
+          import base64
+          import datetime as dt
+          import hashlib
+          import hmac
+          import json
+          import os
+          import plistlib
+          import re
+          import secrets
+          import shutil
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urljoin
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          APPLE = "https://api.appstoreconnect.apple.com"
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+
+          def required(name, pattern=None):
+              value = os.environ.get(name, "").strip()
+              if not value or (pattern and not re.fullmatch(pattern, value)):
+                  raise ValueError(f"请检查 {name}")
+              return value
+
+
+          def command(*args, capture=False, **kwargs):
+              result = subprocess.run(args, stdout=subprocess.PIPE if capture else None, **kwargs)
+              if result.returncode:
+                  # Command arguments can contain the keychain or P12 password.
+                  raise RuntimeError(f"{args[0]} 执行失败（{result.returncode}）")
+              return result.stdout
+
+
+          def apple_token():
+              # Use the runner's Node crypto implementation; the P8 is never a CLI argument.
+              script = """
+              const crypto = require('node:crypto');
+              const env = process.env;
+              const now = Math.floor(Date.now()/1000);
+              const encode = v => Buffer.from(JSON.stringify(v)).toString('base64url');
+              const body = encode({alg:'ES256',kid:env.APP_STORE_CONNECT_KEY_ID,typ:'JWT'}) + '.' +
+                encode({iss:env.APP_STORE_CONNECT_KEY_ISSUER_ID,iat:now-5,exp:now+900,aud:'appstoreconnect-v1'});
+              const key = Buffer.from(env.APP_STORE_CONNECT_KEY_BASE64,'base64');
+              const signature = crypto.sign('sha256',Buffer.from(body),{key,dsaEncoding:'ieee-p1363'});
+              process.stdout.write(body+'.'+signature.toString('base64url'));
+              """
+              return command("node", "-e", script, capture=True).decode()
+
+
+          def apple_get(path, token):
+              url = urljoin(APPLE, path)
+              if not url.startswith(APPLE + "/v1/"):
+                  raise ValueError("无效的 Apple 分页地址")
+              request = Request(url, headers={"Authorization": "Bearer " + token})
+              try:
+                  with build_opener(NoRedirect).open(request, timeout=40) as result:
+                      return json.load(result)
+              except HTTPError as exc:
+                  raise RuntimeError(f"Apple API {exc.code}，请检查 P8 权限和 App ID") from None
+
+
+          def pages(path, token):
+              while path:
+                  result = apple_get(path, token)
+                  yield from result["data"]
+                  path = result.get("links", {}).get("next")
+
+
+          def build_number(app_id, token, minimum):
+              builds = pages(f"/v1/apps/{app_id}/builds?limit=200&fields%5Bbuilds%5D=version", token)
+              number = minimum
+              for build in builds:
+                  value = build["attributes"]["version"].split(".")[0]
+                  if value.isdecimal():
+                      number = max(number, int(value) + 1)
+              return number
+
+
+          def find_profile(bundle, team, identities, token):
+              query = urlencode({"filter[identifier]": bundle})
+              resource = next((b["id"] for b in pages("/v1/bundleIds?" + query, token)
+                               if b["attributes"]["identifier"] == bundle), None)
+              if not resource:
+                  raise ValueError("Apple 未找到匹配的 Bundle ID")
+              profiles = pages(f"/v1/bundleIds/{resource}/profiles?limit=200", token)
+              for item in sorted(profiles, key=lambda p: p["attributes"].get("expirationDate") or "", reverse=True):
+                  attrs = item["attributes"]
+                  if attrs.get("profileType") != "IOS_APP_STORE" or attrs.get("profileState") != "ACTIVE":
+                      continue
+                  content = attrs.get("profileContent") or apple_get(
+                      "/v1/profiles/" + item["id"], token)["data"]["attributes"]["profileContent"]
+                  raw = base64.b64decode(content)
+                  decoded = command("security", "cms", "-D", input=raw, capture=True)
+                  profile = plistlib.loads(decoded)
+                  identifier = profile["Entitlements"]["application-identifier"]
+                  if (team not in profile["TeamIdentifier"] or identifier.partition(".")[2] != bundle
+                          or profile["ExpirationDate"] <= dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)):
+                      continue
+                  for cert in profile["DeveloperCertificates"]:
+                      fingerprint = hashlib.sha1(cert).hexdigest().upper()
+                      if fingerprint in identities:
+                          return profile, raw, fingerprint
+              raise ValueError(f"没有匹配 {bundle}、Team 和 P12 的有效 App Store 描述文件，请在 Apple 后台配置")
+
+
+          def install_identity(tmp):
+              chain = str(tmp / "qa.keychain-db")
+              password = secrets.token_hex(24)
+              cert = tmp / "distribution.p12"
+              cert.write_bytes(base64.b64decode(required("APP_STORE_DISTRIBUTION_CERT_BASE64"), validate=True))
+              command("security", "create-keychain", "-p", password, chain)
+              command("security", "set-keychain-settings", "-lut", "21600", chain)
+              command("security", "unlock-keychain", "-p", password, chain)
+              command("security", "import", str(cert), "-P", os.environ["APP_STORE_DISTRIBUTION_CERT_PASSWORD"],
+                      "-T", "/usr/bin/codesign", "-k", chain)
+              cert.unlink()
+              command("security", "set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, chain,
+                      capture=True)
+              command("security", "list-keychains", "-d", "user", "-s", chain)
+              identities = command("security", "find-identity", "-v", "-p", "codesigning", chain, capture=True).decode()
+              if not re.search(r"[A-F0-9]{40}", identities):
+                  raise ValueError("P12 没有可用的签名身份")
+              return identities
+
+
+          def project_files():
+              root = Path.cwd()
+              def candidates(ext):
+                  return sorted(p for depth in range(3) for p in root.glob("*/" * depth + "*." + ext)
+                                if p.is_dir() and not any(part in {"Pods", "Carthage", "build", ".build"}
+                                                          or part.endswith(".xcodeproj") for part in p.parent.relative_to(root).parts))
+              projects = candidates("xcodeproj")
+              if len(projects) != 1:
+                  raise ValueError("需要一个主 .xcodeproj，支持仓库根目录及下两级目录")
+              project = projects[0]
+              pod_dir = next((p for p in (project.parent, root) if (p / "Podfile").is_file()), None)
+              if pod_dir:
+                  command("pod", "install", cwd=pod_dir)
+              spaces = candidates("xcworkspace")
+              same = [p for p in spaces if p.stem == project.stem]
+              if len(same or spaces) > 1:
+                  raise ValueError("存在多个 workspace，无法确定主工程")
+              args = ["-workspace", str((same or spaces)[0])] if spaces else ["-project", str(project)]
+              return project, args
+
+
+          # Only the app target is modified. Never force app signing onto Pods or unit tests.
+          SETTINGS = r"""
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open(ARGV[0])
+          apps = project.targets.select { |t| t.product_type == 'com.apple.product-type.application' }
+          abort '需要单个 iOS 应用 Target' unless apps.size == 1
+          target = apps.first
+          config = target.build_configurations.find { |c| c.name == 'Release' }
+          abort '没有 Release 配置' unless config
+          s = config.build_settings
+          s.delete_if { |k,_| k.match?(/\A(CODE_SIGN_IDENTITY|CODE_SIGN_STYLE|DEVELOPMENT_TEAM|PROVISIONING_PROFILE(_SPECIFIER)?|MARKETING_VERSION|CURRENT_PROJECT_VERSION)\[/) }
+          s.update('CODE_SIGN_STYLE'=>'Manual','DEVELOPMENT_TEAM'=>ARGV[1],
+                   'CODE_SIGN_IDENTITY'=>'Apple Distribution','PROVISIONING_PROFILE_SPECIFIER'=>ARGV[2],
+                   'PROVISIONING_PROFILE'=>ARGV[3],'MARKETING_VERSION'=>ARGV[4],'CURRENT_PROJECT_VERSION'=>ARGV[5])
+          project.save
+          puts target.name
+          """
+
+
+          def configure(project, args, team, profile, bundle, version, number):
+              target = command("ruby", "-e", SETTINGS, str(project), team, profile["Name"], profile["UUID"],
+                               version, str(number), capture=True).decode().strip().splitlines()[-1]
+              listing = json.loads(command("xcodebuild", "-list", "-json", *args, capture=True))
+              schemes = listing[args[0][1:]]["schemes"]
+              options = [s for s in schemes if not s.startswith("Pods-")]
+              scheme = next((s for s in (target, project.stem, Path(args[1]).stem) if s in schemes), None)
+              if not scheme and len(options) == 1:
+                  scheme = options[0]
+              if not scheme:
+                  raise ValueError("未识别应用 Scheme，请共享与应用 Target 同名的 Scheme")
+              args += ["-scheme", scheme, "-configuration", "Release", "-destination", "generic/platform=iOS"]
+              settings = json.loads(command("xcodebuild", *args, "-showBuildSettings", "-json", capture=True))
+              app = next((s["buildSettings"] for s in settings if s.get("target") == target), {})
+              if app.get("PRODUCT_BUNDLE_IDENTIFIER") != bundle:
+                  raise ValueError("所选分支的 Release Bundle ID 与后台应用不一致")
+              if app.get("INFOPLIST_FILE"):
+                  info = Path(app["SRCROOT"]) / app["INFOPLIST_FILE"]
+                  if info.exists():
+                      for key, value in (("CFBundleShortVersionString", version), ("CFBundleVersion", str(number))):
+                          command("plutil", "-replace", key, "-string", value, str(info))
+              return args
+
+
+          def note(status, message, number=None):
+              base = required("QA_BUILD_REPORT_URL", r"https://[A-Za-z0-9.-]+/api/remote/builds/?")
+              url = base.rstrip("/") + "/" + required("QA_TASK", r"[1-9]\d*") + "/report"
+              data = dict(run_id=required("GITHUB_RUN_ID"), status=status, message=message)
+              if number:
+                  data["build_number"] = number
+              for attempt in range(3):
+                  try:
+                      post(url, data)
+                      return
+                  except (URLError, TimeoutError, OSError):
+                      if attempt == 2:
+                          raise RuntimeError("QA 状态上报失败") from None
+                      time.sleep(2 ** attempt)
+
+
+          def post(url, data):
+              request = Request(url, data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
+              with build_opener(NoRedirect).open(request, timeout=12) as response:
+                  return json.load(response)
+
+
+          def notify(status, message, number):
+              webhook = os.environ.get("DINGTALK_WEBHOOK_URL", "")
+              secret = os.environ.get("DINGTALK_SECRET", "")
+              if not (webhook and secret):
+                  return
+              if not webhook.startswith("https://oapi.dingtalk.com/robot/send?access_token="):
+                  raise ValueError("钉钉地址不正确")
+              ts = str(int(time.time() * 1000))
+              sign = hmac.new(secret.encode(), (ts + "\n" + secret).encode(), hashlib.sha256).digest()
+              url = webhook + "&" + urlencode({"timestamp": ts, "sign": base64.b64encode(sign)})
+              title = {"success": "打包成功", "failed": "打包失败", "cancelled": "打包取消"}[status]
+              repo = required("GITHUB_REPOSITORY")
+              link = f"https://github.com/{repo}/actions/runs/{required('GITHUB_RUN_ID')}"
+              text = "\n\n".join([f"### {title}", repo, required("QA_VERSION") + " · Build " + str(number or "—"),
+                                   required("QA_SHA")[:10], message, f"[查看工作流]({link})"])
+              result = post(url, {"msgtype": "markdown", "markdown": {"title": title, "text": text}})
+              if result.get("errcode") != 0:
+                  raise RuntimeError("钉钉推送失败")
+
+
+          def stage(name, number=None):
+              print(name, flush=True)
+              path = Path(required("RUNNER_TEMP")) / "qa-stage.json"
+              path.write_text(json.dumps([name, number]))
+
+
+          def prepare(tmp):
+              stage("检查应用和签名")
+              app_id = required("APP_STORE_APP_ID", r"[1-9]\d*")
+              if app_id != required("QA_APP_ID"):
+                  raise ValueError("仓库 APP_STORE_APP_ID 与 QA 不符，请先同步应用")
+              version = required("QA_VERSION", r"\d{1,8}\.\d{1,8}\.\d{1,8}")
+              team = required("APP_STORE_CONNECT_TEAM_ID")
+              token = apple_token()
+              bundle = apple_get("/v1/apps/" + app_id, token)["data"]["attributes"]["bundleId"]
+              if bundle != required("QA_BUNDLE_ID"):
+                  raise ValueError("Apple Bundle ID 与 QA 不一致")
+              number = build_number(app_id, token, int(required("QA_NUMBER", r"[1-9]\d*")))
+              stage("导入 P12 签名证书", number)
+              identities = install_identity(tmp)
+              stage("下载已有描述文件", number)
+              profile, raw, fingerprint = find_profile(bundle, team, identities, token)
+              folder = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
+              folder.mkdir(parents=True, exist_ok=True)
+              (folder / (profile["UUID"] + ".mobileprovision")).write_bytes(raw)
+              options = dict(method="app-store-connect", signingStyle="manual", teamID=team,
+                             provisioningProfiles={bundle: profile["UUID"]}, signingCertificate=fingerprint,
+                             manageAppVersionAndBuildNumber=False)
+              (tmp / "options.plist").write_bytes(plistlib.dumps(options))
+              (tmp / "build.json").write_text(json.dumps([bundle, team, profile["Name"], profile["UUID"], version, number]))
+              note("building", "已匹配描述文件，准备归档", number)
+
+
+          def archive(tmp):
+              bundle, team, name, uuid, version, number = json.loads((tmp / "build.json").read_text())
+              stage("安装依赖并配置签名", number)
+              project, args = project_files()
+              args = configure(project, args, team, {"Name": name, "UUID": uuid}, bundle, version, number)
+              stage("Xcode 归档", number)
+              archive_path = tmp / "build.xcarchive"
+              command("xcodebuild", *args, "-archivePath", str(archive_path), "archive")
+              info, = (archive_path / "Products/Applications").glob("*.app/Info.plist")
+              app = plistlib.loads(info.read_bytes())
+              if (app["CFBundleIdentifier"], app["CFBundleShortVersionString"], app["CFBundleVersion"]) != (
+                      bundle, version, str(number)):
+                  raise ValueError("归档应用标识或版本号不符，已停止上传")
+              stage("导出 IPA", number)
+              command("xcodebuild", "-exportArchive", "-archivePath", str(archive_path), "-exportPath",
+                      str(tmp / "ipa"), "-exportOptionsPlist", str(tmp / "options.plist"))
+
+
+          def upload(tmp):
+              number = json.loads((tmp / "build.json").read_text())[-1]
+              stage("上传 App Store Connect", number)
+              note("uploading", "上传 App Store Connect", number)
+              ipa, = (tmp / "ipa").glob("*.ipa")
+              kid = required("APP_STORE_CONNECT_KEY_ID", "[A-Z0-9]{10}")
+              keydir = tmp / "private_keys"
+              keydir.mkdir(mode=0o700)
+              path = keydir / f"AuthKey_{kid}.p8"
+              path.write_bytes(base64.b64decode(required("APP_STORE_CONNECT_KEY_BASE64"), validate=True))
+              try:
+                  command("xcrun", "altool", "--upload-app", "-f", str(ipa), "-t", "ios", "--apiKey", kid,
+                          "--apiIssuer", required("APP_STORE_CONNECT_KEY_ISSUER_ID"), cwd=tmp,
+                          env={**os.environ, "API_PRIVATE_KEYS_DIR": str(keydir)})
+              finally:
+                  path.unlink(missing_ok=True)
+
+
+          def finish(tmp):
+              status = {"success": "success", "cancelled": "cancelled"}.get(required("JOB_STATUS"), "failed")
+              path = tmp.parent / "qa-stage.json"
+              step, number = json.loads(path.read_text()) if path.exists() else ("准备环境或检出代码", None)
+              message = {"success": "IPA 已上传 App Store Connect", "cancelled": "工作流已取消",
+                         "failed": step + "失败，请查看 Actions 日志"}[status]
+              if (tmp / "qa.keychain-db").exists():
+                  subprocess.run(["security", "delete-keychain", str(tmp / "qa.keychain-db")], check=False)
+              shutil.rmtree(tmp, ignore_errors=True)
+              try:
+                  note(status, message, number)
+              except Exception:
+                  print("::warning::结果回传失败，请在 QA 打包历史核对 Actions 状态")
+              try:
+                  notify(status, message, number)
+              except Exception:
+                  print("::warning::钉钉推送失败，请检查机器人设置")
+
+
+          if __name__ == "__main__":
+              os.umask(0o077)
+              directory = Path(required("RUNNER_TEMP")) / "qa-ios"
+              directory.mkdir(exist_ok=True)
+              action = sys.argv[1]
+              if action == "start":
+                  note("building", "准备检出代码")
+              else:
+                  {"prepare": prepare, "archive": archive, "upload": upload, "finish": finish}[action](directory)
+          QA_PY
+          python3 -I "$RUNNER_TEMP/qa_ios.py" start
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Prepare Xcode
+        env:
+          XCODE_VERSION: ${{ vars.QA_XCODE_VERSION }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$QA_SHA"
+          if [[ -n "$XCODE_VERSION" ]]; then
+            sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          elif [[ -d /Applications/Xcode_26.3.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          fi
+          xcodebuild -version
+          if [[ -x "$(brew --prefix ruby)/bin/ruby" ]]; then
+            export PATH="$(brew --prefix ruby)/bin:$PATH"
+            echo "$(brew --prefix ruby)/bin" >> "$GITHUB_PATH"
+          fi
+          ruby -rxcodeproj -e 'exit' || gem install --user-install --no-document xcodeproj -v 1.27.0
+          ruby -rxcodeproj -e 'puts Xcodeproj::VERSION'
+      - name: Download existing profile and install certificate
+        env:
+          APP_STORE_APP_ID: ${{ vars.APP_STORE_APP_ID }}
+          APP_STORE_CONNECT_TEAM_ID: ${{ secrets.APP_STORE_CONNECT_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+          APP_STORE_DISTRIBUTION_CERT_BASE64: ${{ secrets.APP_STORE_DISTRIBUTION_CERT_BASE64 }}
+          APP_STORE_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.APP_STORE_DISTRIBUTION_CERT_PASSWORD }}
+          QA_BUILD_REPORT_URL: ${{ secrets.QA_BUILD_REPORT_URL }}
+        run: python3 -I "$RUNNER_TEMP/qa_ios.py" prepare
+      - name: Install dependencies, archive and export
+        run: python3 -I "$RUNNER_TEMP/qa_ios.py" archive
+      - name: Upload IPA
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+          QA_BUILD_REPORT_URL: ${{ secrets.QA_BUILD_REPORT_URL }}
+        run: python3 -I "$RUNNER_TEMP/qa_ios.py" upload
+      - name: Report result and notify DingTalk
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          QA_BUILD_REPORT_URL: ${{ secrets.QA_BUILD_REPORT_URL }}
+          DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+        run: python3 -I "$RUNNER_TEMP/qa_ios.py" finish
