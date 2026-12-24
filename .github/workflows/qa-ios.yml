@@ -1,4 +1,4 @@
-# Managed by QA iOS v1 sha256=e081febca11d4d6a9783e8e740d3ceb8a13a5d44dc4dbad86da1561103939889
+# Managed by QA iOS v2 sha256=47e9731b9d83d8cfafc0adf03ff702d42090ecf73178f2b1931f9ab21eac8ba0
 name: QA iOS
 run-name: 'QA #${{ inputs.task }} · ${{ inputs.version }}'
 on:
@@ -9,7 +9,7 @@ on:
       number: {required: true, type: string}
       sha: {required: true, type: string}
       app_id: {required: true, type: string}
-      bundle_id: {required: true, type: string}
+      bundle_id: {required: false, type: string}
 permissions:
   contents: read
 concurrency:
@@ -287,7 +287,10 @@ jobs:
               team = required("APP_STORE_CONNECT_TEAM_ID")
               token = apple_token()
               bundle = apple_get("/v1/apps/" + app_id, token)["data"]["attributes"]["bundleId"]
-              if bundle != required("QA_BUNDLE_ID"):
+              if not bundle:
+                  raise ValueError("App Store Connect 未返回 Bundle ID")
+              expected_bundle = os.environ.get("QA_BUNDLE_ID", "").strip()
+              if expected_bundle and bundle != expected_bundle:
                   raise ValueError("Apple Bundle ID 与 QA 不一致")
               number = build_number(app_id, token, int(required("QA_NUMBER", r"[1-9]\d*")))
               stage("导入 P12 签名证书", number)
