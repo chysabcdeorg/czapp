@@ -1,4 +1,4 @@
-# Managed by QA iOS v2 sha256=47e9731b9d83d8cfafc0adf03ff702d42090ecf73178f2b1931f9ab21eac8ba0
+# Managed by QA iOS v3 sha256=82842708a74e83755aaa4ec600586e109fd3a133f54d92d4778d6c3929700d7d
 name: QA iOS
 run-name: 'QA #${{ inputs.task }} · ${{ inputs.version }}'
 on:
@@ -43,13 +43,16 @@ jobs:
           import re
           import secrets
           import shutil
+          import socket
+          import ssl
           import subprocess
           import sys
           import time
+          from http.client import HTTPException
           from pathlib import Path
           from urllib.error import HTTPError, URLError
           from urllib.parse import urlencode, urljoin
-          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
           APPLE = "https://api.appstoreconnect.apple.com"
 
@@ -57,6 +60,14 @@ jobs:
           class NoRedirect(HTTPRedirectHandler):
               def redirect_request(self, *args):
                   return None
+
+
+          def https_client():
+              # Some macOS Python distributions do not include the system CA bundle.
+              context = ssl.create_default_context()
+              if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+                  context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+              return build_opener(NoRedirect, HTTPSHandler(context=context))
 
 
           def required(name, pattern=None):
@@ -96,7 +107,7 @@ jobs:
                   raise ValueError("无效的 Apple 分页地址")
               request = Request(url, headers={"Authorization": "Bearer " + token})
               try:
-                  with build_opener(NoRedirect).open(request, timeout=40) as result:
+                  with https_client().open(request, timeout=40) as result:
                       return json.load(result)
               except HTTPError as exc:
                   raise RuntimeError(f"Apple API {exc.code}，请检查 P8 权限和 App ID") from None
@@ -230,25 +241,65 @@ jobs:
               return args
 
 
+          class ReportError(RuntimeError):
+              """Only include diagnostics safe for the Actions log."""
+
+
+          def report_http_error(exc):
+              try:
+                  with exc:
+                      body = json.loads(exc.read(4096))
+                  detail = body.get("error") if isinstance(body, dict) else None
+              except (OSError, ValueError):
+                  detail = None
+              known = ("等待 GitHub 确认 Run ID", "Run ID 不匹配", "任务状态已变化", "记录不存在，请刷新后重试",
+                       "Build 号无效", "run_id 为空或格式不正确", "status 为空或格式不正确", "需要 JSON 对象",
+                       "请求为空或超过 512 KB")
+              hint = detail if detail in known else {
+                  401: "需要身份验证", 403: "访问被拒绝", 404: "请核对上报地址和任务 ID",
+                  409: "任务冲突", 429: "请求限流"
+              }.get(exc.code, "服务端拒绝请求")
+              transient = exc.code in (408, 429) or 500 <= exc.code < 600 or detail == known[0]
+              return f"HTTP {exc.code} · {hint}", transient
+
+
           def note(status, message, number=None):
               base = required("QA_BUILD_REPORT_URL", r"https://[A-Za-z0-9.-]+/api/remote/builds/?")
               url = base.rstrip("/") + "/" + required("QA_TASK", r"[1-9]\d*") + "/report"
               data = dict(run_id=required("GITHUB_RUN_ID"), status=status, message=message)
               if number:
                   data["build_number"] = number
-              for attempt in range(3):
+              for attempt in range(4):
+                  retry = True
                   try:
-                      post(url, data)
+                      result = post(url, data)
+                      if not isinstance(result, dict) or result.get("ok") is not True:
+                          raise ValueError()
                       return
-                  except (URLError, TimeoutError, OSError):
-                      if attempt == 2:
-                          raise RuntimeError("QA 状态上报失败") from None
-                      time.sleep(2 ** attempt)
+                  except HTTPError as exc:
+                      reason, retry = report_http_error(exc)
+                  except (URLError, OSError, HTTPException) as exc:
+                      cause = getattr(exc, "reason", exc)
+                      if isinstance(cause, ssl.SSLCertVerificationError):
+                          reason, retry = f"TLS 证书验证失败（{cause.verify_code}）", False
+                      elif isinstance(cause, socket.gaierror):
+                          reason = "DNS 解析失败"
+                      elif isinstance(cause, (TimeoutError, socket.timeout)):
+                          reason = "连接或响应超时"
+                      else:
+                          reason = f"连接异常（{type(cause).__name__}）"
+                  except ValueError:
+                      reason, retry = "响应格式异常，请核对 QA_BUILD_REPORT_URL", False
+                  error = f"QA 状态上报失败（{status}，第 {attempt + 1} 次）· {reason}"
+                  if not retry or attempt == 3:
+                      raise ReportError(error)
+                  print(error + "，正在重试", flush=True)
+                  time.sleep(2 ** (attempt + 1))
 
 
           def post(url, data):
               request = Request(url, data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
-              with build_opener(NoRedirect).open(request, timeout=12) as response:
+              with https_client().open(request, timeout=12) as response:
                   return json.load(response)
 
 
@@ -355,6 +406,8 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
               try:
                   note(status, message, number)
+              except ReportError as exc:
+                  print(f"::warning::{exc}，请在 QA 打包历史核对 Actions 状态")
               except Exception:
                   print("::warning::结果回传失败，请在 QA 打包历史核对 Actions 状态")
               try:
@@ -369,7 +422,9 @@ jobs:
               directory.mkdir(exist_ok=True)
               action = sys.argv[1]
               if action == "start":
+                  stage("首次上报 QA 状态")
                   note("building", "准备检出代码")
+                  stage("准备环境或检出代码")
               else:
                   {"prepare": prepare, "archive": archive, "upload": upload, "finish": finish}[action](directory)
           QA_PY
